@@ -1,128 +1,79 @@
-local AOBScan = core.AOBScan
-local intToHex = utils.intToHex
-local writeByte = core.writeByte
-local readByte = core.readByte
 local itob = utils.itob
+local writeByte = core.writeByte
+local readInteger = core.readInteger
 local calculateCodeSize = core.calculateCodeSize
 local allocateCode = core.allocateCode
 local writeCode = core.writeCode
 local getRelativeAddress = core.getRelativeAddress
-local relTo = core.relTo
 local allocate = core.allocate
+
+-- Time each click is held down, and then released.
+local REPEAT_MS = 100
+
+local function scan(name, pattern)
+    local ok, address = pcall(core.AOBScan, pattern)
+    if ok then return address end
+    log(ERROR, "Autoclicker is off: " .. name .. " not found")
+end
 
 return {
 
     enable = function(self, config)
-        local crusaderStart = AOBScan("4D 5A 90 00 03 00 00 00 04 00 00 00 FF FF 00 00 B8 00 00 00 00 00 00 00 40 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 18 01 00 00 0E 1F BA 0E 00 B4 09 CD 21 B8 01 4C CD 21 54 68 69 73 20 70 72 6F 67 72 61 6D 20 63 61 6E 6E 6F 74 20 62 65 20 72 75 6E 20 69 6E 20 44 4F 53")
-        
-        -- 189 when crusader hd
-        -- 100 when crusader extreme
-        local gameVersion = readByte(crusaderStart + 288)
+        -- MouseState update, once per frame; ECX is the mouse state, its byte 0x1FA holds the button bits.
+        local mouseUpdate = scan("mouse update", "83 EC 08 53 55 56 57 8B F1 ? ? ? ? ? ? 8B 4E 14 8B 56 40")
+        local shiftRead = scan("shift state", "6A 28 FF 15 ? ? ? ? 66 85 C0 74 1C 83 3D ? ? ? ? 00 74 0C 81 2D")
+        local shopWrite = scan("shop state", "83 F8 01 56 8B 74 24 08 C7 05 ? ? ? ? 01 00 00 00 75 05")
+        local timerRead = scan("timer", "8B 3D ? ? ? ? FF D7 A3 ? ? ? ? A3 ? ? ? ? 33 C0")
+        if not (mouseUpdate and shiftRead and shopWrite and timerRead) then return end
 
-        local leftClickAddress = -1
-        local shiftAddress = -1
-        local hook_point = -1
-        local shopOpenAddress = -1
+        local shiftAddress = readInteger(shiftRead + 15)
+        local shopOpenAddress = readInteger(shopWrite + 10)
+        local timeGetTime = readInteger(timerRead + 2)
+        local hook_point = mouseUpdate + 4
 
-        if gameVersion == 189 then
-            log(DEBUG, "Crusader HD Detected")
-            -- Stronghold Crusader.exe+B2CBAA
-            leftClickAddress = crusaderStart + 11717546
-            -- Stronghold Crusader.exe+B224F0
-            shiftAddress = crusaderStart + 11674864
-            -- Stronghold Crusader.exe+68104
-            hook_point = crusaderStart + 426244
-            -- Stronghold Crusader.exe+AD31CC 
-            shopOpenAddress = crusaderStart + 11350476
-        elseif gameVersion == 100 then
-            log(DEBUG, "Crusader Extreme Detected")
-            -- Stronghold_Crusader_Extreme.exe+B2D02A
-            leftClickAddress = crusaderStart + 11718698
-            -- Stronghold_Crusader_Extreme.exe+B22970
-            shiftAddress = crusaderStart + 11676016
-            -- Stronghold_Crusader_Extreme.exe+68324 
-            hook_point = crusaderStart + 426788
-            -- Stronghold_Crusader_Extreme.exe+267CFC2
-            shopOpenAddress = crusaderStart + 40357826
-        else 
-            log(DEBUG, "Game Version Unknown")
-        end
+        local nextToggle = allocate(4)
+        local active = allocate(1)
+        local down = allocate(1)
+        writeByte(active, 0)
+        writeByte(down, 0)
 
-        log(DEBUG, "Left click address: " .. intToHex(leftClickAddress))
-        log(DEBUG, "Shift address: " .. intToHex(shiftAddress))
-        log(DEBUG, "Hook address: " .. intToHex(hook_point))
-        log(DEBUG, "Shop address: " .. intToHex(shopOpenAddress))
-
-        local counterAddress = allocate(1)  -- allocate 1 byte for counter
-        local lastShiftValue = allocate(1)  -- byte to store previous shift state (0 or 1)
-
-        writeByte(counterAddress, 0x00)     -- initialize counter to 0
-
+        -- While Shift is held in a shop, the left button goes down for REPEAT_MS and up for REPEAT_MS.
+        -- When either ends, a button left down by the repeat is released; other button bits are untouched.
         local code = {
-            -- -- Save registers we will use (eax, edx, ecx)
-            0x50,               -- push eax
-
-            -- 
-            -- start of mouse release logic
-            -- 
-
-            -- Load shift state into AL
-            0xA0, itob(shiftAddress),            -- mov al, [shiftAddress]
-
-            -- Compare AL with [lastShiftValue]
-            0x3A, 0x05, itob(lastShiftValue),    -- cmp al, [lastShiftValue]
-            0x74, 0x14,                          -- je skip_reset
-
-            -- Compare [lastShiftValue] == 1
-            0x80, 0x3D, itob(lastShiftValue), 0x01, -- cmp byte [lastShiftValue], 1
-            0x75, 0x0B,                          -- jne skip_reset
-
-            -- Compare AL == 0
-            0x3C, 0x00,                          -- cmp al, 0
-            0x75, 0x07,                          -- jne skip_reset
-
-            -- shift just released → set [leftClickAddress] = 0
-            0xC6, 0x05, itob(leftClickAddress), 0x00, -- mov byte [leftClickAddress], 0
-
-            -- skip_reset:
-            -- Save current shift into [lastShiftValue]
-            0xA2, itob(lastShiftValue),         -- mov [lastShiftValue], al
-
-            -- 
-            -- end of mouse release logic
-            -- 
-
-            -- Check if shop is open (byte)
-            0xA0, itob(shopOpenAddress), -- mov al, [shopOpenAddress]
-            0x84, 0xC0,               -- test al, al
-            0x74, 0x2C,               -- je skip_hook
-
-            -- Check if shift is held (byte)
-            0xA0, itob(shiftAddress), -- mov al, [shiftAddress]
-            0x84, 0xC0,               -- test al, al
-            0x74, 0x23,               -- je skip_hook
-
-            -- Load counter (byte)
-            0xA0, itob(counterAddress), -- mov al, [counterAddress]
-            0xFE, 0xC0,                 -- inc al
-            0xA2, itob(counterAddress), -- mov [counterAddress], al
-
-            -- Compare counter with 6
-            0x3C, 0x06,               -- cmp al, 6
-            0x7C, 0x13,               -- jl continue_hook
-
-            -- Reset counter to 0
-            0x30, 0xC0,               -- xor al, al
-            0xA2, itob(counterAddress), -- mov [counterAddress], al
-
-            -- Toggle leftClickAddress byte (0 <-> 1)
-            -- 1 means mouse down, 0 means mouse up
-            0xA0, itob(leftClickAddress), -- mov al, [leftClickAddress]
-            0x34, 0x01,                   -- xor al, 1
-            0xA2, itob(leftClickAddress), -- mov [leftClickAddress], al
-
-            -- Restore registers
-            0x58,               -- pop eax
+            0x51,                                     -- push ecx
+            0x80, 0x3D, itob(shiftAddress), 0x00,     -- cmp byte [shift], 0
+            0x74, 0x54,                               -- je stop
+            0x80, 0x3D, itob(shopOpenAddress), 0x00,  -- cmp byte [shop], 0
+            0x74, 0x4B,                               -- je stop
+            0xFF, 0x15, itob(timeGetTime),            -- call [timeGetTime]
+            0x8B, 0x0C, 0x24,                         -- mov ecx, [esp]
+            0x80, 0x3D, itob(active), 0x00,           -- cmp byte [active], 0
+            0x75, 0x13,                               -- jne running
+            0xC6, 0x05, itob(active), 0x01,           -- mov byte [active], 1
+            0x05, itob(REPEAT_MS),                    -- add eax, REPEAT_MS
+            0xA3, itob(nextToggle),                   -- mov [nextToggle], eax
+            0xEB, 0x4D,                               -- jmp done
+            -- running:
+            0x8B, 0xD0,                               -- mov edx, eax
+            0x2B, 0x15, itob(nextToggle),             -- sub edx, [nextToggle]
+            0x78, 0x43,                               -- js done
+            0x05, itob(REPEAT_MS),                    -- add eax, REPEAT_MS
+            0xA3, itob(nextToggle),                   -- mov [nextToggle], eax
+            0x80, 0x35, itob(down), 0x01,             -- xor byte [down], 1
+            0x74, 0x29,                               -- jz release
+            0x80, 0x89, 0xFA, 0x01, 0x00, 0x00, 0x01, -- or byte [ecx+1FA], 1
+            0xEB, 0x27,                               -- jmp done
+            -- stop:
+            0x80, 0x3D, itob(active), 0x00,           -- cmp byte [active], 0
+            0x74, 0x1E,                               -- je done
+            0xC6, 0x05, itob(active), 0x00,           -- mov byte [active], 0
+            0x80, 0x3D, itob(down), 0x00,             -- cmp byte [down], 0
+            0x74, 0x0E,                               -- je done
+            0xC6, 0x05, itob(down), 0x00,             -- mov byte [down], 0
+            -- release:
+            0x80, 0xA1, 0xFA, 0x01, 0x00, 0x00, 0xFE, -- and byte [ecx+1FA], FE
+            -- done:
+            0x59,                                     -- pop ecx
 
             -- Original overwritten instructions at hook_point
             0x55,               -- push ebp
@@ -156,5 +107,3 @@ return {
     end,
 
 }
-
-
