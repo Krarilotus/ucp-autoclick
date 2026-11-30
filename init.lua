@@ -11,14 +11,17 @@ local FIRST_MS = 100
 local PERIOD_MS = 200
 -- A longer gap between mouse updates (window inactive or stalled) cancels the repeat.
 local STALL_MS = 500
--- Menu item size.
+-- Menu item size and fields.
 local ITEM_SIZE = 0x50
+local ITEM_PARAMETER = 0x18
+local ITEM_IMAGE = 0x20
+local ITEM_MENU = 0x4C
 -- MouseState: left button pressed this frame.
 local LEFT_CLICK_START = 0x34
 
 -- Building panels and their buttons as {action parameter, image}, in menu order after the
--- panel's first item. The first `repeats` buttons repeat; the market's goods arrows only
--- identify its panel.
+-- panel's first item. The first `repeats` buttons repeat; each of their pairs occurs once in
+-- the building menu. The market's goods arrows only identify its panel.
 local PANELS = {
     { name = "market", repeats = 2,
       buttons = { { 0, 0x14D }, { 1, 0x14D }, { 2, 0x208 }, { 3, 0x209 } } },
@@ -98,12 +101,16 @@ return {
         local timerRead = scan("timer", "8B 3D ? ? ? ? FF D7 A3 ? ? ? ? A3 ? ? ? ? 33 C0")
         if not (mouseUpdate and mouseGate and hoverSite and clickBody and shiftRead and timerRead) then return end
 
-        local items = {}
+        -- The UI module may move the building menu's items to a new array, so a button is
+        -- matched by its menu and its pair, not by its address.
+        local buttons = {}
+        local panelItem
         for _, panel in ipairs(PANELS) do
             local first = scan(panel.name .. " buttons", panelPattern(panel.buttons))
             if not first then return end
+            panelItem = first
             for i = 1, panel.repeats do
-                items[#items + 1] = first + i * ITEM_SIZE
+                buttons[#buttons + 1] = panel.buttons[i]
             end
         end
 
@@ -154,9 +161,18 @@ return {
         emit(0x0F, 0x84, rel("inactive"))                  -- je inactive
         emit(0x80, 0x3D, itob(shiftAddress), 0x00)         -- cmp byte [shift], 0
         emit(0x0F, 0x84, rel("out"))                       -- je out
-        for _, item in ipairs(items) do
-            emit(0x81, 0xFE, itob(item))                   -- cmp esi, item
+        -- The menu constructor stores the menu in every item, before the first frame.
+        emit(0x8B, 0x46, ITEM_MENU)                        -- mov eax, [esi+menu]
+        emit(0x3B, 0x05, itob(panelItem + ITEM_MENU))      -- cmp eax, [building menu]
+        emit(0x0F, 0x85, rel("out"))                       -- jne out
+        emit(0x8B, 0x46, ITEM_PARAMETER)                   -- mov eax, [esi+parameter]
+        emit(0x8B, 0x4E, ITEM_IMAGE)                       -- mov ecx, [esi+image]
+        for i, button in ipairs(buttons) do
+            emit(0x3D, itob(button[1]))                    -- cmp eax, parameter
+            emit(0x0F, 0x85, rel("next" .. i))             -- jne next
+            emit(0x81, 0xF9, itob(button[2]))              -- cmp ecx, image
             emit(0x0F, 0x84, rel("eligible"))              -- je eligible
+            emit("next" .. i)
         end
         emit(0xE9, rel("out"))                             -- jmp out
         emit("eligible")
