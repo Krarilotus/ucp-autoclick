@@ -1,6 +1,6 @@
 # Auto Clicker
 
-**Author**: americanpotato  
+**Author**: americanpotato & Krarilotus  
 **Version**: 1.0.2
 **Repository**: [https://github.com/americanpotato/ucp-autoclick](https://github.com/americanpotato/ucp-autoclick)
 
