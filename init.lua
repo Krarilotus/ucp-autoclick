@@ -1,153 +1,215 @@
-local AOBScan = core.AOBScan
-local intToHex = utils.intToHex
-local writeByte = core.writeByte
-local readByte = core.readByte
 local itob = utils.itob
+local readInteger = core.readInteger
 local calculateCodeSize = core.calculateCodeSize
 local allocateCode = core.allocateCode
 local writeCode = core.writeCode
-local getRelativeAddress = core.getRelativeAddress
 local relTo = core.relTo
 local allocate = core.allocate
+
+-- Delay from Shift on a button to its first repeat, and the time between repeats.
+local FIRST_MS = 100
+local PERIOD_MS = 200
+-- A longer gap between mouse updates (window inactive or stalled) cancels the repeat.
+local STALL_MS = 500
+-- Menu item size and fields.
+local ITEM_SIZE = 0x50
+local ITEM_PARAMETER = 0x18
+local ITEM_IMAGE = 0x20
+local ITEM_MENU = 0x4C
+-- MouseState: left button pressed this frame.
+local LEFT_CLICK_START = 0x34
+
+-- Building panels and their buttons as {action parameter, image}, in menu order after the
+-- panel's first item. The first `repeats` buttons repeat; each of their pairs occurs once in
+-- the building menu. The market's goods arrows only identify its panel.
+local PANELS = {
+    { name = "market", repeats = 2,
+      buttons = { { 0, 0x14D }, { 1, 0x14D }, { 2, 0x208 }, { 3, 0x209 } } },
+    { name = "barracks", repeats = 7,
+      buttons = { { 24, 0x5B }, { 25, 0x5C }, { 22, 0x5D }, { 23, 0x5E }, { 26, 0x5F }, { 27, 0x60 }, { 28, 0x61 } } },
+    { name = "mercenary post", repeats = 7,
+      buttons = { { 70, 0x22F }, { 71, 0x230 }, { 72, 0x231 }, { 73, 0x232 }, { 74, 0x234 }, { 75, 0x233 }, { 76, 0x235 } } },
+    { name = "engineers guild", repeats = 2,
+      buttons = { { 30, 0x40000076 }, { 29, 0x40000077 } } },
+    { name = "cathedral", repeats = 1,
+      buttons = { { 37, 0x4000009A } } },
+    { name = "tunnelers guild", repeats = 1,
+      buttons = { { 5, 0x40000075 } } },
+}
+
+local function scan(name, pattern)
+    local ok, address = pcall(core.AOBScan, pattern)
+    if ok then return address end
+    log(ERROR, "Autoclicker is off: " .. name .. " not found")
+end
+
+local function hexInt(value)
+    return string.format("%02X %02X %02X %02X", table.unpack(itob(value)))
+end
+
+local function wildcards(count)
+    return string.rep(" ?", count)
+end
+
+-- The panel's first menu item, then each button: type, action parameter and image.
+local function panelPattern(buttons)
+    local pattern = "00 00 00 01" .. wildcards(ITEM_SIZE - 4)
+    for _, button in ipairs(buttons) do
+        pattern = pattern .. " 03 00 00 02" .. wildcards(0x14) .. " " .. hexInt(button[1])
+            .. wildcards(4) .. " " .. hexInt(button[2]) .. wildcards(ITEM_SIZE - 0x24)
+    end
+    return pattern
+end
+
+local function rel(target)
+    return relTo(target, -4)
+end
+
+-- Flat code table builder; tables of bytes are inlined, strings are labels.
+local function assembler()
+    local code = {}
+    return code, function(...)
+        for _, value in ipairs({ ... }) do
+            if type(value) == "table" then
+                for _, byte in ipairs(value) do code[#code + 1] = byte end
+            else
+                code[#code + 1] = value
+            end
+        end
+    end
+end
+
+local function install(code)
+    local address = allocateCode(calculateCodeSize(code))
+    writeCode(address, code)
+    return address
+end
 
 return {
 
     enable = function(self, config)
-        local crusaderStart = AOBScan("4D 5A 90 00 03 00 00 00 04 00 00 00 FF FF 00 00 B8 00 00 00 00 00 00 00 40 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 18 01 00 00 0E 1F BA 0E 00 B4 09 CD 21 B8 01 4C CD 21 54 68 69 73 20 70 72 6F 67 72 61 6D 20 63 61 6E 6E 6F 74 20 62 65 20 72 75 6E 20 69 6E 20 44 4F 53")
-        
-        -- 189 when crusader hd
-        -- 100 when crusader extreme
-        local gameVersion = readByte(crusaderStart + 288)
+        -- MouseState update, once per frame while the window is active; ECX is the mouse state.
+        local mouseUpdate = scan("mouse update", "83 EC 08 53 55 56 57 8B F1 ? ? ? ? ? ? 8B 4E 14 8B 56 40")
+        -- The main loop's gate of that update: focus-lost and active flags, then the mouse state.
+        local mouseGate = scan("mouse gate", "39 1D ? ? ? ? 75 17 39 1D ? ? ? ? 74 0F B9 ? ? ? ? E8")
+        -- Menu item handler, after its hit test found the cursor on the item (ESI).
+        local hoverSite = scan("menu hover", "83 FF 04 66 89 5E 32 75")
+        -- Its click body: press time and click state, the item's action with its parameter, and
+        -- the handler's return.
+        local clickBody = scan("menu click", "FF D5 89 46 40 89 46 3C 66 89 5E 34 89 1D ? ? ? ? 8B 4E 18 8B 56 14 51 FF D2")
+        local shiftRead = scan("shift state", "6A 28 FF 15 ? ? ? ? 66 85 C0 74 1C 83 3D ? ? ? ? 00 74 0C 81 2D")
+        local timerRead = scan("timer", "8B 3D ? ? ? ? FF D7 A3 ? ? ? ? A3 ? ? ? ? 33 C0")
+        if not (mouseUpdate and mouseGate and hoverSite and clickBody and shiftRead and timerRead) then return end
 
-        local leftClickAddress = -1
-        local shiftAddress = -1
-        local hook_point = -1
-        local shopOpenAddress = -1
-
-        if gameVersion == 189 then
-            log(DEBUG, "Crusader HD Detected")
-            -- Stronghold Crusader.exe+B2CBAA
-            leftClickAddress = crusaderStart + 11717546
-            -- Stronghold Crusader.exe+B224F0
-            shiftAddress = crusaderStart + 11674864
-            -- Stronghold Crusader.exe+68104
-            hook_point = crusaderStart + 426244
-            -- Stronghold Crusader.exe+AD31CC 
-            shopOpenAddress = crusaderStart + 11350476
-        elseif gameVersion == 100 then
-            log(DEBUG, "Crusader Extreme Detected")
-            -- Stronghold_Crusader_Extreme.exe+B2D02A
-            leftClickAddress = crusaderStart + 11718698
-            -- Stronghold_Crusader_Extreme.exe+B22970
-            shiftAddress = crusaderStart + 11676016
-            -- Stronghold_Crusader_Extreme.exe+68324 
-            hook_point = crusaderStart + 426788
-            -- Stronghold_Crusader_Extreme.exe+267CFC2
-            shopOpenAddress = crusaderStart + 40357826
-        else 
-            log(DEBUG, "Game Version Unknown")
+        -- The UI module may move the building menu's items to a new array, so a button is
+        -- matched by its menu and its pair, not by its address.
+        local buttons = {}
+        local panelItem
+        for _, panel in ipairs(PANELS) do
+            local first = scan(panel.name .. " buttons", panelPattern(panel.buttons))
+            if not first then return end
+            panelItem = first
+            for i = 1, panel.repeats do
+                buttons[#buttons + 1] = panel.buttons[i]
+            end
         end
 
-        log(DEBUG, "Left click address: " .. intToHex(leftClickAddress))
-        log(DEBUG, "Shift address: " .. intToHex(shiftAddress))
-        log(DEBUG, "Hook address: " .. intToHex(hook_point))
-        log(DEBUG, "Shop address: " .. intToHex(shopOpenAddress))
+        local focusLost = readInteger(mouseGate + 2)
+        local windowActive = readInteger(mouseGate + 10)
+        local mouseState = readInteger(mouseGate + 17)
+        local shiftAddress = readInteger(shiftRead + 15)
+        local timeGetTime = readInteger(timerRead + 2)
 
-        local counterAddress = allocate(1)  -- allocate 1 byte for counter
-        local lastShiftValue = allocate(1)  -- byte to store previous shift state (0 or 1)
+        local lastRun = allocate(4)
+        local deadline = allocate(4)
+        local lastItem = allocate(4)
+        local hovering = allocate(1)
 
-        writeByte(counterAddress, 0x00)     -- initialize counter to 0
+        -- Each mouse update: a long gap, Shift up, or no repeating button hovered in the
+        -- previous frame restarts the repeat.
+        local frame, emit = assembler()
+        emit(0x51)                                         -- push ecx
+        emit(0xFF, 0x15, itob(timeGetTime))                -- call [timeGetTime]
+        emit(0x8B, 0xD0)                                   -- mov edx, eax
+        emit(0x2B, 0x15, itob(lastRun))                    -- sub edx, [lastRun]
+        emit(0xA3, itob(lastRun))                          -- mov [lastRun], eax
+        emit(0x81, 0xFA, itob(STALL_MS))                   -- cmp edx, STALL_MS
+        emit(0x0F, 0x87, rel("restart"))                   -- ja restart
+        emit(0x80, 0x3D, itob(shiftAddress), 0x00)         -- cmp byte [shift], 0
+        emit(0x0F, 0x84, rel("restart"))                   -- je restart
+        emit(0x80, 0x3D, itob(hovering), 0x00)             -- cmp byte [hovering], 0
+        emit(0x0F, 0x85, rel("keep"))                      -- jne keep
+        emit("restart")
+        emit(0xC7, 0x05, itob(lastItem), itob(0))          -- mov dword [lastItem], 0
+        emit("keep")
+        emit(0xC6, 0x05, itob(hovering), 0x00)             -- mov byte [hovering], 0
+        emit(0x59)                                         -- pop ecx
+        emit(0x55, 0x56, 0x57, 0x8B, 0xF1)                 -- push ebp; push esi; push edi; mov esi, ecx (original)
+        emit(0xE9, rel(mouseUpdate + 9))
+        writeCode(mouseUpdate + 4, { 0xE9, rel(install(frame)) })
 
-        local code = {
-            -- -- Save registers we will use (eax, edx, ecx)
-            0x50,               -- push eax
-
-            -- 
-            -- start of mouse release logic
-            -- 
-
-            -- Load shift state into AL
-            0xA0, itob(shiftAddress),            -- mov al, [shiftAddress]
-
-            -- Compare AL with [lastShiftValue]
-            0x3A, 0x05, itob(lastShiftValue),    -- cmp al, [lastShiftValue]
-            0x74, 0x14,                          -- je skip_reset
-
-            -- Compare [lastShiftValue] == 1
-            0x80, 0x3D, itob(lastShiftValue), 0x01, -- cmp byte [lastShiftValue], 1
-            0x75, 0x0B,                          -- jne skip_reset
-
-            -- Compare AL == 0
-            0x3C, 0x00,                          -- cmp al, 0
-            0x75, 0x07,                          -- jne skip_reset
-
-            -- shift just released → set [leftClickAddress] = 0
-            0xC6, 0x05, itob(leftClickAddress), 0x00, -- mov byte [leftClickAddress], 0
-
-            -- skip_reset:
-            -- Save current shift into [lastShiftValue]
-            0xA2, itob(lastShiftValue),         -- mov [lastShiftValue], al
-
-            -- 
-            -- end of mouse release logic
-            -- 
-
-            -- Check if shop is open (byte)
-            0xA0, itob(shopOpenAddress), -- mov al, [shopOpenAddress]
-            0x84, 0xC0,               -- test al, al
-            0x74, 0x2C,               -- je skip_hook
-
-            -- Check if shift is held (byte)
-            0xA0, itob(shiftAddress), -- mov al, [shiftAddress]
-            0x84, 0xC0,               -- test al, al
-            0x74, 0x23,               -- je skip_hook
-
-            -- Load counter (byte)
-            0xA0, itob(counterAddress), -- mov al, [counterAddress]
-            0xFE, 0xC0,                 -- inc al
-            0xA2, itob(counterAddress), -- mov [counterAddress], al
-
-            -- Compare counter with 6
-            0x3C, 0x06,               -- cmp al, 6
-            0x7C, 0x13,               -- jl continue_hook
-
-            -- Reset counter to 0
-            0x30, 0xC0,               -- xor al, al
-            0xA2, itob(counterAddress), -- mov [counterAddress], al
-
-            -- Toggle leftClickAddress byte (0 <-> 1)
-            -- 1 means mouse down, 0 means mouse up
-            0xA0, itob(leftClickAddress), -- mov al, [leftClickAddress]
-            0x34, 0x01,                   -- xor al, 1
-            0xA2, itob(leftClickAddress), -- mov [leftClickAddress], al
-
-            -- Restore registers
-            0x58,               -- pop eax
-
-            -- Original overwritten instructions at hook_point
-            0x55,               -- push ebp
-            0x56,               -- push esi
-            0x57,               -- push edi
-            0x8B, 0xF1,         -- mov esi, ecx
-
-            -- Jump back to hook_point + 5 (since we replaced 5 bytes)
-            0xE9, function(address)
-                return itob(getRelativeAddress(address, hook_point + 5, -4))
-            end
-        }
-
-        -- Calculate code size and allocate memory for the hook code
-        local codeSize = calculateCodeSize(code)
-        local codeAddr = allocateCode(codeSize)
-        writeCode(codeAddr, code)
-
-        -- Overwrite original code with jump to our hook
-        local jmpToHook = {
-            0xE9, function(address)
-                return itob(getRelativeAddress(address, codeAddr, -4))
-            end
-        }
-        writeCode(hook_point, jmpToHook)
+        -- On the frame's hit test of a repeating button with Shift held, the handler continues in
+        -- its click body as for a real click: FIRST_MS after Shift went down on it, then every PERIOD_MS.
+        -- Deadlines advance by PERIOD_MS; after a stall of a full period they restart from now,
+        -- without catch-up. A real click on the button restarts the delay.
+        local hover
+        hover, emit = assembler()
+        emit(0x60)                                         -- pushad
+        emit(0x83, 0x3D, itob(focusLost), 0x00)            -- cmp dword [focusLost], 0
+        emit(0x0F, 0x85, rel("inactive"))                  -- jne inactive
+        emit(0x83, 0x3D, itob(windowActive), 0x00)         -- cmp dword [windowActive], 0
+        emit(0x0F, 0x84, rel("inactive"))                  -- je inactive
+        emit(0x80, 0x3D, itob(shiftAddress), 0x00)         -- cmp byte [shift], 0
+        emit(0x0F, 0x84, rel("out"))                       -- je out
+        -- The menu constructor stores the menu in every item, before the first frame.
+        emit(0x8B, 0x46, ITEM_MENU)                        -- mov eax, [esi+menu]
+        emit(0x3B, 0x05, itob(panelItem + ITEM_MENU))      -- cmp eax, [building menu]
+        emit(0x0F, 0x85, rel("out"))                       -- jne out
+        emit(0x8B, 0x46, ITEM_PARAMETER)                   -- mov eax, [esi+parameter]
+        emit(0x8B, 0x4E, ITEM_IMAGE)                       -- mov ecx, [esi+image]
+        for i, button in ipairs(buttons) do
+            emit(0x3D, itob(button[1]))                    -- cmp eax, parameter
+            emit(0x0F, 0x85, rel("next" .. i))             -- jne next
+            emit(0x81, 0xF9, itob(button[2]))              -- cmp ecx, image
+            emit(0x0F, 0x84, rel("eligible"))              -- je eligible
+            emit("next" .. i)
+        end
+        emit(0xE9, rel("out"))                             -- jmp out
+        emit("eligible")
+        emit(0xC6, 0x05, itob(hovering), 0x01)             -- mov byte [hovering], 1
+        emit(0xFF, 0x15, itob(timeGetTime))                -- call [timeGetTime]
+        emit(0x3B, 0x35, itob(lastItem))                   -- cmp esi, [lastItem]
+        emit(0x0F, 0x85, rel("start"))                     -- jne start
+        emit(0x83, 0x3D, itob(mouseState + LEFT_CLICK_START), 0x00) -- cmp dword [leftClickStart], 0
+        emit(0x0F, 0x85, rel("start"))                     -- jne start
+        emit(0x8B, 0xD0)                                   -- mov edx, eax
+        emit(0x2B, 0x15, itob(deadline))                   -- sub edx, [deadline]
+        emit(0x0F, 0x88, rel("out"))                       -- js out
+        emit(0x8B, 0x15, itob(deadline))                   -- mov edx, [deadline]
+        emit(0x81, 0xC2, itob(PERIOD_MS))                  -- add edx, PERIOD_MS
+        emit(0x89, 0x15, itob(deadline))                   -- mov [deadline], edx
+        emit(0x2B, 0xC2)                                   -- sub eax, edx
+        emit(0x0F, 0x88, rel("click"))                     -- js click
+        emit(0x03, 0xC2)                                   -- add eax, edx
+        emit(0x05, itob(PERIOD_MS))                        -- add eax, PERIOD_MS
+        emit(0xA3, itob(deadline))                         -- mov [deadline], eax
+        emit("click")
+        emit(0x61)                                         -- popad
+        emit(0x66, 0x89, 0x5E, 0x32)                       -- mov [esi+32], bx (original)
+        emit(0xE9, rel(clickBody))                         -- jmp click body
+        emit("start")
+        emit(0x89, 0x35, itob(lastItem))                   -- mov [lastItem], esi
+        emit(0x05, itob(FIRST_MS))                         -- add eax, FIRST_MS
+        emit(0xA3, itob(deadline))                         -- mov [deadline], eax
+        emit(0xE9, rel("out"))                             -- jmp out
+        emit("inactive")
+        emit(0xC7, 0x05, itob(lastItem), itob(0))          -- mov dword [lastItem], 0
+        emit("out")
+        emit(0x61)                                         -- popad
+        emit(0x66, 0x89, 0x5E, 0x32)                       -- mov [esi+32], bx (original)
+        emit(0x83, 0xFF, 0x04)                             -- cmp edi, 4 (original)
+        emit(0xE9, rel(hoverSite + 7))
+        writeCode(hoverSite, { 0xE9, rel(install(hover)), 0x90, 0x90 })
 
     end,
 
@@ -156,5 +218,3 @@ return {
     end,
 
 }
-
-
