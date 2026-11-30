@@ -11,14 +11,8 @@ local FIRST_MS = 100
 local PERIOD_MS = 200
 -- A longer gap between mouse updates (window inactive or stalled) cancels the repeat.
 local STALL_MS = 500
--- Menu items: size, and the fields of a click as the menu handler sets them.
+-- Menu item size.
 local ITEM_SIZE = 0x50
-local ITEM_ACTION = 0x14
-local ITEM_PARAMETER = 0x18
-local ITEM_CLICKED = 0x34
-local ITEM_CLICK_TIME = 0x3C
-local ITEM_PRESS_TIME = 0x40
-local ITEM_HOLD_COUNT = 0x44
 -- MouseState: left button pressed this frame.
 local LEFT_CLICK_START = 0x34
 
@@ -97,11 +91,12 @@ return {
         local mouseGate = scan("mouse gate", "39 1D ? ? ? ? 75 17 39 1D ? ? ? ? 74 0F B9 ? ? ? ? E8")
         -- Menu item handler, after its hit test found the cursor on the item (ESI).
         local hoverSite = scan("menu hover", "83 FF 04 66 89 5E 32 75")
-        -- Its click: the click state is set, then the item's action is called with its parameter.
-        local clickRead = scan("menu click", "89 1D ? ? ? ? 8B 4E 18 8B 56 14 51 FF D2")
+        -- Its click body: press time and click state, the item's action with its parameter, and
+        -- the handler's return.
+        local clickBody = scan("menu click", "FF D5 89 46 40 89 46 3C 66 89 5E 34 89 1D ? ? ? ? 8B 4E 18 8B 56 14 51 FF D2")
         local shiftRead = scan("shift state", "6A 28 FF 15 ? ? ? ? 66 85 C0 74 1C 83 3D ? ? ? ? 00 74 0C 81 2D")
         local timerRead = scan("timer", "8B 3D ? ? ? ? FF D7 A3 ? ? ? ? A3 ? ? ? ? 33 C0")
-        if not (mouseUpdate and mouseGate and hoverSite and clickRead and shiftRead and timerRead) then return end
+        if not (mouseUpdate and mouseGate and hoverSite and clickBody and shiftRead and timerRead) then return end
 
         local items = {}
         for _, panel in ipairs(PANELS) do
@@ -115,12 +110,10 @@ return {
         local focusLost = readInteger(mouseGate + 2)
         local windowActive = readInteger(mouseGate + 10)
         local mouseState = readInteger(mouseGate + 17)
-        local clickState = readInteger(clickRead + 2)
         local shiftAddress = readInteger(shiftRead + 15)
         local timeGetTime = readInteger(timerRead + 2)
 
         local lastRun = allocate(4)
-        local now = allocate(4)
         local deadline = allocate(4)
         local lastItem = allocate(4)
         local hovering = allocate(1)
@@ -148,8 +141,8 @@ return {
         emit(0xE9, rel(mouseUpdate + 9))
         writeCode(mouseUpdate + 4, { 0xE9, rel(install(frame)) })
 
-        -- On the frame's hit test of a repeating button with Shift held, the button's action runs
-        -- as a real click runs it: FIRST_MS after Shift went down on it, then every PERIOD_MS.
+        -- On the frame's hit test of a repeating button with Shift held, the handler continues in
+        -- its click body as for a real click: FIRST_MS after Shift went down on it, then every PERIOD_MS.
         -- Deadlines advance by PERIOD_MS; after a stall of a full period they restart from now,
         -- without catch-up. A real click on the button restarts the delay.
         local hover
@@ -169,7 +162,6 @@ return {
         emit("eligible")
         emit(0xC6, 0x05, itob(hovering), 0x01)             -- mov byte [hovering], 1
         emit(0xFF, 0x15, itob(timeGetTime))                -- call [timeGetTime]
-        emit(0xA3, itob(now))                              -- mov [now], eax
         emit(0x3B, 0x35, itob(lastItem))                   -- cmp esi, [lastItem]
         emit(0x0F, 0x85, rel("start"))                     -- jne start
         emit(0x83, 0x3D, itob(mouseState + LEFT_CLICK_START), 0x00) -- cmp dword [leftClickStart], 0
@@ -186,18 +178,9 @@ return {
         emit(0x05, itob(PERIOD_MS))                        -- add eax, PERIOD_MS
         emit(0xA3, itob(deadline))                         -- mov [deadline], eax
         emit("click")
-        emit(0xA1, itob(now))                              -- mov eax, [now]
-        emit(0x89, 0x46, ITEM_PRESS_TIME)                  -- mov [esi+40], eax
-        emit(0x89, 0x46, ITEM_CLICK_TIME)                  -- mov [esi+3C], eax
-        emit(0x66, 0xC7, 0x46, ITEM_CLICKED, 0x01, 0x00)   -- mov word [esi+34], 1
-        emit(0xC7, 0x05, itob(clickState), itob(1))        -- mov dword [clickState], 1
-        emit(0xFF, 0x76, ITEM_PARAMETER)                   -- push dword [esi+18]
-        emit(0xFF, 0x56, ITEM_ACTION)                      -- call dword [esi+14]
-        emit(0x83, 0xC4, 0x04)                             -- add esp, 4
-        emit(0xC7, 0x46, ITEM_HOLD_COUNT, itob(0))         -- mov dword [esi+44], 0
-        emit(0x66, 0xA1, itob(clickState))                 -- mov ax, [clickState]
-        emit(0x66, 0x89, 0x46, ITEM_CLICKED)               -- mov [esi+34], ax
-        emit(0xE9, rel("out"))                             -- jmp out
+        emit(0x61)                                         -- popad
+        emit(0x66, 0x89, 0x5E, 0x32)                       -- mov [esi+32], bx (original)
+        emit(0xE9, rel(clickBody))                         -- jmp click body
         emit("start")
         emit(0x89, 0x35, itob(lastItem))                   -- mov [lastItem], esi
         emit(0x05, itob(FIRST_MS))                         -- add eax, FIRST_MS
