@@ -6,4 +6,4 @@
 
 Enables an autoclicker when shift is held down over a shop button: market buy and sell, and the recruit buttons of the mercenary post, barracks, engineers guild, tunnelers guild and cathedral.
 
-Each click holds the button for 100 ms and releases it for 100 ms: five clicks per second.
+The first repeat comes 100 ms after Shift is held on the button, then five per second.
