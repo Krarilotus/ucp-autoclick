@@ -8,7 +8,7 @@ local allocate = core.allocate
 
 -- Delay from Shift on a button to its first repeat, and the time between repeats.
 local FIRST_MS = 100
-local PERIOD_MS = 200
+local PERIOD_MS = 50
 -- A longer gap between mouse updates (window inactive or stalled) cancels the repeat.
 local STALL_MS = 500
 -- Menu item size and fields.
